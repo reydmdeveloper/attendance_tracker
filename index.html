@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>Attendance Tracker (Final – All Filters)</title>
+<title>Attendance Tracker (Exact Time from Date)</title>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 
@@ -19,7 +19,7 @@ input, select { padding: 5px; margin-right: 8px; }
 </head>
 <body>
 
-<h2>Attendance Tracker (Night Shift + Date & Name Filter)</h2>
+<h2>Attendance Tracker (Exact Login/Logout Time)</h2>
 
 <input type="file" id="fileInput" accept=".txt"><br><br>
 
@@ -69,7 +69,13 @@ document.getElementById("fileInput").addEventListener("change", e => {
 });
 
 /* ---------- HELPERS ---------- */
-function buildDate(ddmmyyyy, h, m) {
+function buildDate(ddmmyyyy, hhmm, ampm) {
+    let [h, m] = hhmm.split(":").map(Number);
+    ampm = ampm.toLowerCase();
+
+    if (ampm === "pm" && h !== 12) h += 12;
+    if (ampm === "am" && h === 12) h = 0;
+
     const [dd, mm, yyyy] = ddmmyyyy.split("/").map(Number);
     return new Date(yyyy, mm - 1, dd, h, m, 0, 0);
 }
@@ -101,44 +107,48 @@ function processData() {
     const namesSet = new Set();
 
     lines.forEach(line => {
-        const r = /^(\d{2}\/\d{2}\/\d{4}),.*-\s(.+?):\s(Login|Logout)@([\d.]+)(am|pm)/i;
+        // ✔ TIME IS TAKEN FROM DATE-TIME PART ONLY
+        const r = /^(\d{2}\/\d{2}\/\d{4}),\s(\d{1,2}:\d{2})\s(am|pm)\s-\s(.+?):\s(Login|Logout)/i;
         const m = line.match(r);
         if (!m) return;
 
         const date = m[1];
-        const name = m[2];
+        const time = m[2];
+        const ampm = m[3];
+        const name = m[4];
+        const type = m[5];
+
         if (!name.toLowerCase().endsWith("rey")) return;
 
-        let [h, min] = m[4].split(".").map(Number);
-        const mer = m[5].toLowerCase();
-        if (mer === "pm" && h !== 12) h += 12;
-        if (mer === "am" && h === 12) h = 0;
+        const dateTime = buildDate(date, time, ampm);
 
         events.push({
             name,
-            type: m[3],
+            type,
             date,
-            h,
-            min
+            dateTime
         });
 
         namesSet.add(name);
     });
 
-    events.sort((a, b) =>
-        buildDate(a.date, a.h, a.min) - buildDate(b.date, b.h, b.min)
-    );
+    // Sort by actual timestamp
+    events.sort((a, b) => a.dateTime - b.dateTime);
 
+    // Pair login/logout
     events.forEach(e => {
         if (e.type === "Login") openLogin[e.name] = e;
 
         if (e.type === "Logout" && openLogin[e.name]) {
             const l = openLogin[e.name];
 
-            let loginDT = buildDate(l.date, l.h, l.min);
-            let logoutDT = buildDate(e.date, e.h, e.min);
+            let loginDT = l.dateTime;
+            let logoutDT = e.dateTime;
 
-            if (logoutDT <= loginDT) logoutDT.setDate(logoutDT.getDate() + 1);
+            // Night shift fix
+            if (logoutDT <= loginDT) {
+                logoutDT = new Date(logoutDT.getTime() + 24 * 60 * 60 * 1000);
+            }
 
             const mins = (logoutDT - loginDT) / 60000;
             if (mins <= 0) return;
