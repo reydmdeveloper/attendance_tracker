@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Attendance Tracker (Final – All Filters)</title>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+<style>
+body { font-family: Arial, sans-serif; background: #f4f6f8; padding: 20px; }
+textarea { width: 100%; height: 160px; padding: 10px; }
+button { padding: 8px 14px; margin-top: 8px; background: #007bff; color: #fff; border: none; cursor: pointer; }
+table { width: 100%; margin-top: 15px; border-collapse: collapse; background: #fff; }
+th, td { border: 1px solid #ccc; padding: 8px; text-align: center; }
+th { background: #e9ecef; }
+.filters { margin-top: 10px; }
+input, select { padding: 5px; margin-right: 8px; }
+</style>
+</head>
+<body>
+
+<h2>Attendance Tracker (Night Shift + Date & Name Filter)</h2>
+
+<input type="file" id="fileInput" accept=".txt"><br><br>
+
+<textarea id="inputText" placeholder="Paste full month attendance logs here..."></textarea><br>
+
+<button onclick="processData()">Process</button>
+<button onclick="exportExcel()">Export to Excel</button>
+
+<div class="filters">
+    <label>From:
+        <input type="date" id="fromDate">
+    </label>
+    <label>To:
+        <input type="date" id="toDate">
+    </label>
+    <label>Name:
+        <select id="nameFilter">
+            <option value="">All</option>
+        </select>
+    </label>
+    <button onclick="applyFilter()">Filter</button>
+    <button onclick="clearFilter()">Clear</button>
+</div>
+
+<table>
+<thead>
+<tr>
+<th>Date</th>
+<th>Name</th>
+<th>Login</th>
+<th>Logout</th>
+<th>Total Effort</th>
+<th>Overtime (&gt;9h)</th>
+</tr>
+</thead>
+<tbody id="tableBody"></tbody>
+</table>
+
+<script>
+let allRows = [];
+let visibleRows = [];
+
+document.getElementById("fileInput").addEventListener("change", e => {
+    const reader = new FileReader();
+    reader.onload = ev => inputText.value = ev.target.result;
+    reader.readAsText(e.target.files[0]);
+});
+
+/* ---------- HELPERS ---------- */
+function buildDate(ddmmyyyy, h, m) {
+    const [dd, mm, yyyy] = ddmmyyyy.split("/").map(Number);
+    return new Date(yyyy, mm - 1, dd, h, m, 0, 0);
+}
+
+function minutesToHHMM(mins) {
+    const h = Math.floor(mins / 60);
+    const m = Math.round(mins % 60);
+    return `${h}:${m.toString().padStart(2, "0")}`;
+}
+
+function formatTime(d) {
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
+}
+
+function ddmmyyyyToISO(d) {
+    const [dd, mm, yyyy] = d.split("/");
+    return `${yyyy}-${mm}-${dd}`;
+}
+
+/* ---------- PROCESS DATA ---------- */
+function processData() {
+    const lines = inputText.value.trim().split("\n");
+    allRows = [];
+    visibleRows = [];
+
+    const events = [];
+    const daily = {};
+    const openLogin = {};
+    const namesSet = new Set();
+
+    lines.forEach(line => {
+        const r = /^(\d{2}\/\d{2}\/\d{4}),.*-\s(.+?):\s(Login|Logout)@([\d.]+)(am|pm)/i;
+        const m = line.match(r);
+        if (!m) return;
+
+        const date = m[1];
+        const name = m[2];
+        if (!name.toLowerCase().endsWith("rey")) return;
+
+        let [h, min] = m[4].split(".").map(Number);
+        const mer = m[5].toLowerCase();
+        if (mer === "pm" && h !== 12) h += 12;
+        if (mer === "am" && h === 12) h = 0;
+
+        events.push({
+            name,
+            type: m[3],
+            date,
+            h,
+            min
+        });
+
+        namesSet.add(name);
+    });
+
+    events.sort((a, b) =>
+        buildDate(a.date, a.h, a.min) - buildDate(b.date, b.h, b.min)
+    );
+
+    events.forEach(e => {
+        if (e.type === "Login") openLogin[e.name] = e;
+
+        if (e.type === "Logout" && openLogin[e.name]) {
+            const l = openLogin[e.name];
+
+            let loginDT = buildDate(l.date, l.h, l.min);
+            let logoutDT = buildDate(e.date, e.h, e.min);
+
+            if (logoutDT <= loginDT) logoutDT.setDate(logoutDT.getDate() + 1);
+
+            const mins = (logoutDT - loginDT) / 60000;
+            if (mins <= 0) return;
+
+            const key = `${l.date}_${e.name}`;
+            if (!daily[key]) {
+                daily[key] = {
+                    date: l.date,
+                    name: e.name,
+                    mins: 0,
+                    firstLogin: loginDT,
+                    lastLogout: logoutDT
+                };
+            }
+
+            daily[key].mins += mins;
+            daily[key].firstLogin = new Date(Math.min(daily[key].firstLogin, loginDT));
+            daily[key].lastLogout = new Date(Math.max(daily[key].lastLogout, logoutDT));
+
+            delete openLogin[e.name];
+        }
+    });
+
+    Object.values(daily).forEach(r => {
+        const overtimeMins = Math.max(0, r.mins - (9 * 60));
+
+        allRows.push({
+            date: r.date,
+            iso: ddmmyyyyToISO(r.date),
+            name: r.name,
+            login: formatTime(r.firstLogin),
+            logout: formatTime(r.lastLogout),
+            effort: minutesToHHMM(r.mins),
+            overtime: overtimeMins > 0 ? minutesToHHMM(overtimeMins) : "0:00"
+        });
+    });
+
+    populateNameFilter(namesSet);
+    visibleRows = [...allRows];
+    renderTable();
+}
+
+/* ---------- NAME FILTER ---------- */
+function populateNameFilter(names) {
+    const sel = document.getElementById("nameFilter");
+    sel.innerHTML = '<option value="">All</option>';
+    [...names].sort().forEach(n => {
+        const opt = document.createElement("option");
+        opt.value = n;
+        opt.textContent = n;
+        sel.appendChild(opt);
+    });
+}
+
+/* ---------- FILTER ---------- */
+function applyFilter() {
+    const from = fromDate.value;
+    const to = toDate.value;
+    const name = nameFilter.value;
+
+    visibleRows = allRows.filter(r => {
+        if (from && r.iso < from) return false;
+        if (to && r.iso > to) return false;
+        if (name && r.name !== name) return false;
+        return true;
+    });
+
+    renderTable();
+}
+
+function clearFilter() {
+    fromDate.value = "";
+    toDate.value = "";
+    nameFilter.value = "";
+    visibleRows = [...allRows];
+    renderTable();
+}
+
+/* ---------- RENDER ---------- */
+function renderTable() {
+    tableBody.innerHTML = "";
+    visibleRows.forEach(r => {
+        tableBody.innerHTML += `
+        <tr>
+            <td>${r.date}</td>
+            <td>${r.name}</td>
+            <td>${r.login}</td>
+            <td>${r.logout}</td>
+            <td>${r.effort}</td>
+            <td>${r.overtime}</td>
+        </tr>`;
+    });
+}
+
+/* ---------- EXCEL EXPORT ---------- */
+function exportExcel() {
+    if (!visibleRows.length) return alert("No data to export");
+
+    const ws = XLSX.utils.json_to_sheet(
+        visibleRows.map(r => ({
+            Date: r.date,
+            Name: r.name,
+            Login: r.login,
+            Logout: r.logout,
+            Effort: r.effort,
+            Overtime: r.overtime
+        }))
+    );
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Attendance");
+    XLSX.writeFile(wb, "Attendance_Report.xlsx");
+}
+</script>
+
+</body>
+</html>
